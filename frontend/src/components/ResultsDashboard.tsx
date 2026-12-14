@@ -1,19 +1,44 @@
 import { useState } from 'react';
-import { CircleCheck, FileText, HelpCircle, ListChecks } from 'lucide-react';
+import { CircleCheck, FileText, HelpCircle, ListChecks, Save } from 'lucide-react';
 import ReviewPanel from '@/components/ReviewPanel';
 import EditableCard from '@/components/EditableCard';
 import CopyButton from '@/components/CopyButton';
-import type { AnalysisResult } from '@/lib/types';
+import ExportBar from '@/components/ExportBar';
+import ReplyLoop from '@/components/ReplyLoop';
+import type { AnalysisResult, EditedTexts } from '@/lib/types';
 import { buildReportText, checklistToText, questionsToText } from '@/lib/utils';
 
-export default function ResultsDashboard({ result }: { result: AnalysisResult }) {
+interface DashboardProps {
+  result: AnalysisResult;
+  /** texts restored from a saved version (edited brief/checklist/questions) */
+  initialTexts?: EditedTexts | null;
+  onReply: (reply: string) => void;
+  isReplying: boolean;
+  replyError: string | null;
+  savingEnabled: boolean;
+  onSave: (texts: EditedTexts) => void;
+  saveNotice: { ok: boolean; text: string } | null;
+}
+
+export default function ResultsDashboard({
+  result,
+  initialTexts,
+  onReply,
+  isReplying,
+  replyError,
+  savingEnabled,
+  onSave,
+  saveNotice,
+}: DashboardProps) {
   const originalBrief = result.brief_text;
   const originalChecklist = checklistToText(result.deliverables);
   const originalQuestions = questionsToText(result.questions);
 
-  const [brief, setBrief] = useState(originalBrief);
-  const [checklist, setChecklist] = useState(originalChecklist);
-  const [questions, setQuestions] = useState(originalQuestions);
+  const [brief, setBrief] = useState(initialTexts?.brief ?? originalBrief);
+  const [checklist, setChecklist] = useState(initialTexts?.checklist ?? originalChecklist);
+  const [questions, setQuestions] = useState(initialTexts?.questions ?? originalQuestions);
+  const hasEdits = brief !== originalBrief || checklist !== originalChecklist || questions !== originalQuestions;
+  const texts: EditedTexts = { brief, checklist, questions };
 
   const fullReport = buildReportText({ brief, checklist, questions });
 
@@ -31,7 +56,29 @@ export default function ResultsDashboard({ result }: { result: AnalysisResult })
             </p>
           </div>
         </div>
-        <CopyButton text={fullReport} label="Copy everything" />
+        <div className="flex flex-col gap-2 sm:items-end">
+          <div className="flex flex-wrap items-center gap-2">
+            <CopyButton text={fullReport} label="Copy everything" />
+            {savingEnabled && (
+              <button
+                type="button"
+                onClick={() => onSave(texts)}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs font-semibold text-emerald-700 hover:bg-emerald-100"
+              >
+                <Save className="h-3.5 w-3.5" /> Save this version
+              </button>
+            )}
+          </div>
+          <ExportBar texts={texts} />
+          {!savingEnabled && (
+            <p className="text-[11px] text-slate-400">Nothing is stored. To keep versions, turn on “Saved briefs” below.</p>
+          )}
+          {saveNotice && (
+            <p role="status" className={`text-[11px] ${saveNotice.ok ? 'text-emerald-700' : 'text-red-600'}`}>
+              {saveNotice.text}
+            </p>
+          )}
+        </div>
       </div>
 
       {result.summary && (
@@ -78,6 +125,8 @@ export default function ResultsDashboard({ result }: { result: AnalysisResult })
         copyLabel="Copy questions"
         accent="bg-amber-500"
       />
+
+      <ReplyLoop result={result} onReply={onReply} isReplying={isReplying} error={replyError} hasEdits={hasEdits} />
     </div>
   );
 }
