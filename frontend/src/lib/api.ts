@@ -5,8 +5,11 @@ import type {
   ApiError,
   ClientQuestion,
   Deliverable,
+  ChangeKind,
   ItemLabel,
   Priority,
+  ReplyChange,
+  ReplyRequest,
   ReviewItem,
   VagueTerm,
 } from '@/lib/types';
@@ -20,7 +23,9 @@ function parseItems(value: unknown): ReviewItem[] {
     const label = str(raw.label) as ItemLabel;
     const point = str(raw.point).trim();
     if (!['confirmed', 'unclear', 'missing'].includes(label) || !point) return [];
-    return [{ label, point, category: str(raw.category) || 'other', quote: str(raw.quote), note: str(raw.note) }];
+    const source = raw.source === 'reply' ? ('reply' as const) : ('request' as const);
+    const round = typeof raw.round === 'number' ? raw.round : 0;
+    return [{ label, point, category: str(raw.category) || 'other', quote: str(raw.quote), note: str(raw.note), source, round }];
   });
 }
 
@@ -58,7 +63,36 @@ function parseQuestions(value: unknown): ClientQuestion[] {
     .filter((q) => q.question);
 }
 
-export async function analyzeRequest(input: AnalysisRequest): Promise<AnalysisResult> {
+function parseChanges(value: unknown): ReplyChange[] {
+  if (!Array.isArray(value)) return [];
+  return value.filter(isObj).flatMap((raw) => {
+    const kind = str(raw.kind) as ChangeKind;
+    const from = str(raw.from_label) as ItemLabel;
+    if (!['resolved', 'new', 'still_open'].includes(kind) || !str(raw.point)) return [];
+    return [{ kind, point: str(raw.point), quote: str(raw.quote), from_label: ['confirmed', 'unclear', 'missing'].includes(from) ? from : 'unclear' }];
+  });
+}
+
+function parseResult(data: Record<string, unknown>, fallbackRequest: string): AnalysisResult {
+  const items = parseItems(data.items);
+  const count = (label: ItemLabel) => items.filter((i) => i.label === label).length;
+  return {
+    success: true,
+    original_request: str(data.original_request) || fallbackRequest,
+    summary: str(data.summary).trim(),
+    items,
+    vague_terms: parseVague(data.vague_terms),
+    deliverables: parseDeliverables(data.deliverables),
+    questions: parseQuestions(data.questions),
+    brief_text: str(data.brief_text),
+    counts: { confirmed: count('confirmed'), unclear: count('unclear'), missing: count('missing') },
+    replies: Array.isArray(data.replies) ? data.replies.filter((r): r is string => typeof r === 'string') : [],
+    changes: parseChanges(data.changes),
+  };
+}
+
+/** POST JSON to the backend with a 2 minute timeout and friendly errors. */
+async function postJson(url: string, body: unknown): Promise<Record<string, unknown>> {
   let response: Response;
 
   // Never leave the user waiting forever: give up after 2 minutes.
@@ -66,10 +100,10 @@ export async function analyzeRequest(input: AnalysisRequest): Promise<AnalysisRe
   const timeout = setTimeout(() => controller.abort(), 120_000);
 
   try {
-    response = await fetch(API_ENDPOINTS.generate, {
+    response = await fetch(url, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(input),
+      body: JSON.stringify(body),
       signal: controller.signal,
     });
   } catch (err) {
@@ -104,19 +138,25 @@ export async function analyzeRequest(input: AnalysisRequest): Promise<AnalysisRe
     };
     throw error;
   }
+  return data;
+}
 
-  const items = parseItems(data.items);
-  const count = (label: ItemLabel) => items.filter((i) => i.label === label).length;
+export async function analyzeRequest(input: AnalysisRequest): Promise<AnalysisResult> {
+  const data = await postJson(API_ENDPOINTS.generate, input);
+  return parseResult(data, input.request);
+}
 
-  return {
-    success: true,
-    original_request: str(data.original_request) || input.request,
-    summary: str(data.summary).trim(),
-    items,
-    vague_terms: parseVague(data.vague_terms),
-    deliverables: parseDeliverables(data.deliverables),
-    questions: parseQuestions(data.questions),
-    brief_text: str(data.brief_text),
-    counts: { confirmed: count('confirmed'), unclear: count('unclear'), missing: count('missing') },
-  };
+/** Round 3: send the client's reply; the server re-reviews it and returns the updated analysis. */
+export async function submitReply(input: ReplyRequest): Promise<AnalysisResult> {
+  const { result } = input;
+  const data = await postJson(API_ENDPOINTS.reply, {
+    request: input.request,
+    reply: input.reply,
+    replies: input.replies,
+    items: result.items,
+    deliverables: result.deliverables,
+    vague_terms: result.vague_terms,
+    summary: result.summary,
+  });
+  return parseResult(data, input.request);
 }
