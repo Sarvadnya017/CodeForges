@@ -8,6 +8,7 @@ export const API_BASE_URL =
 
 export const API_ENDPOINTS = {
   generate: `${API_BASE_URL}/generate`,
+  reply: `${API_BASE_URL}/reply`,
   health: `${API_BASE_URL}/health`,
 };
 
