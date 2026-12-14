@@ -91,6 +91,11 @@ export default function ReviewPanel({ result }: { result: AnalysisResult }) {
                       {item.quote && (
                         <p className="mt-1.5 flex items-start gap-1.5 text-xs italic text-slate-500">
                           <Quote className="mt-0.5 h-3 w-3 shrink-0" />“{item.quote}”
+                          {item.source === 'reply' && item.round ? (
+                            <span className="ml-1 not-italic rounded bg-emerald-50 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700">
+                              client reply {item.round}
+                            </span>
+                          ) : null}
                         </p>
                       )}
                       {item.note && <p className="mt-1 text-xs text-slate-500">{item.note}</p>}
