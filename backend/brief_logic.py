@@ -80,12 +80,19 @@ def normalise_items(raw_items: Any, request: str) -> list[dict]:
                 note = (note + " " if note else "") + (
                     "Moved to Unclear: no matching phrase was found in the original request."
                 )
+        source = "reply" if raw.get("source") == "reply" else "request"
+        try:
+            rnd = int(raw.get("round") or 0)
+        except (TypeError, ValueError):
+            rnd = 0
         items.append({
             "label": label,
             "point": point,
             "category": category,
             "quote": quote,
             "note": note,
+            "source": source,
+            "round": max(0, min(rnd, 20)) if source == "reply" else 0,
         })
     return items
 
@@ -146,7 +153,14 @@ def normalise_questions(raw_items: Any) -> list[dict]:
     return out[:10]
 
 
-def build_brief_text(items: list[dict], request: str) -> str:
+def _client_wrote(item: dict) -> str:
+    if not item["quote"]:
+        return ""
+    where = f" in reply {item['round']}" if item.get("source") == "reply" and item.get("round") else ""
+    return f' [client wrote{where}: "{item["quote"]}"]'
+
+
+def build_brief_text(items: list[dict], request: str, replies: Optional[list[str]] = None) -> str:
     """Draft brief built ONLY from confirmed items. Unresolved fields = 'To be confirmed'."""
     lines = ["PROJECT BRIEF (DRAFT - for client confirmation)", ""]
     for key, heading in BRIEF_SECTIONS:
@@ -155,8 +169,7 @@ def build_brief_text(items: list[dict], request: str) -> str:
         unclear = [i for i in items if i["label"] == "unclear" and i["category"] == key]
         if confirmed:
             for item in confirmed:
-                suffix = f' [client wrote: "{item["quote"]}"]' if item["quote"] else ""
-                lines.append(f"- {item['point']}{suffix}")
+                lines.append(f"- {item['point']}{_client_wrote(item)}")
         else:
             lines.append(f"- {TBC}")
         for item in unclear:
@@ -167,20 +180,53 @@ def build_brief_text(items: list[dict], request: str) -> str:
     if other:
         lines.append("OTHER CONFIRMED DETAILS")
         for item in other:
-            suffix = f' [client wrote: "{item["quote"]}"]' if item["quote"] else ""
-            lines.append(f"- {item['point']}{suffix}")
+            lines.append(f"- {item['point']}{_client_wrote(item)}")
         lines.append("")
 
     lines.append("ORIGINAL REQUEST (QUOTED)")
     for line in request.strip().splitlines():
         lines.append(f"> {line}" if line.strip() else ">")
+    for n, reply in enumerate(replies or [], start=1):
+        lines.append("")
+        lines.append(f"CLIENT REPLY {n} (QUOTED)")
+        for line in reply.strip().splitlines():
+            lines.append(f"> {line}" if line.strip() else ">")
     return "\n".join(lines).strip()
+
+
+class NotAProjectRequest(Exception):
+    """The pasted text is not a client's request for work, so there is nothing to review."""
+
+
+NOT_A_REQUEST_MESSAGE = (
+    "This doesn't look like a client project request, so there is nothing to review. "
+    "Paste a message where a client asks for work (for example a website, an app, a design "
+    "or a report) and try again."
+)
+TOO_SHORT_MESSAGE = (
+    "That is too short to review. Paste the client's full request, at least one or two sentences "
+    "that say what they want built or done."
+)
+
+
+def check_request_text(text: str) -> Optional[str]:
+    """Cheap offline check before calling the AI. Returns an error message, or None if the text is usable."""
+    words = re.findall(r"\w+", text, flags=re.UNICODE)
+    letters = sum(1 for ch in text if ch.isalpha())
+    if len(words) < 3 or letters < 10 or len({w.lower() for w in words}) < 3:
+        return TOO_SHORT_MESSAGE
+    if letters < 0.4 * len(re.sub(r"\s", "", text)):  # mostly digits or symbols
+        return NOT_A_REQUEST_MESSAGE
+    return None
 
 
 def build_analysis(data: Any, request: str) -> dict:
     """Turn the raw AI JSON into the validated API response body (without 'success')."""
     if not isinstance(data, dict):
         raise ValueError("The AI response must be a JSON object.")
+
+    if data.get("is_project_request") is False:
+        raise NotAProjectRequest(_clean_str(data.get("not_a_request_reason"), 300))
 
     items = normalise_items(data.get("items"), request)
     if not items:
@@ -195,4 +241,123 @@ def build_analysis(data: Any, request: str) -> dict:
         "questions": normalise_questions(data.get("questions")),
         "brief_text": build_brief_text(items, request),
         "counts": {label: sum(1 for i in items if i["label"] == label) for label in LABELS},
+    }
+
+
+# --------------------------------------------------------------------------
+# Improvement 2: client-reply loop
+# --------------------------------------------------------------------------
+MAX_REPLIES = 5
+MAX_NEW_ITEMS = 8
+
+
+def merge_deliverables(existing: list[dict], incoming: list[dict]) -> list[dict]:
+    """Keep every existing deliverable; upgrade to confirmed only with a verified quote."""
+    merged = [dict(d) for d in existing]
+    index = {d["title"].lower(): d for d in merged}
+    for d in incoming:
+        key = d["title"].lower()
+        if key in index:
+            if index[key]["status"] != "confirmed" and d["status"] == "confirmed":
+                index[key]["status"] = "confirmed"
+                index[key]["quote"] = d["quote"]
+        else:
+            merged.append(dict(d))
+            index[key] = merged[-1]
+    return merged
+
+
+def apply_reply(
+    data: Any,
+    request: str,
+    replies: list[str],
+    reply: str,
+    items_in: Any,
+    deliverables_in: Any = None,
+    vague_terms_in: Any = None,
+    summary: str = "",
+) -> dict:
+    """Merge the AI's review of a client reply into the existing analysis.
+
+    Safety rules (same spirit as Round 2):
+    - An open point (unclear/missing) moves to Confirmed ONLY if the AI gives a quote
+      that really appears in the client's latest reply. Otherwise it stays open.
+    - Confirmed points are never changed by a reply.
+    - New points found in the reply are verified against the reply text too.
+    """
+    if not isinstance(data, dict):
+        raise ValueError("The AI response must be a JSON object.")
+
+    previous_corpus = "\n\n".join([request] + replies)
+    corpus = previous_corpus + "\n\n" + reply
+    round_no = len(replies) + 1
+
+    items = normalise_items(items_in, previous_corpus)
+    if not items:
+        raise ValueError("There are no existing review items to update.")
+
+    changes: list[dict] = []
+    resolved_ids: set[int] = set()
+
+    raw_updates = data.get("item_updates")
+    if isinstance(raw_updates, list):
+        for raw in raw_updates:
+            if not isinstance(raw, dict):
+                continue
+            idx = raw.get("id")
+            if isinstance(idx, bool) or not isinstance(idx, int) or not 0 <= idx < len(items):
+                continue
+            item = items[idx]
+            if item["label"] == "confirmed" or idx in resolved_ids:
+                continue
+            if raw.get("resolved") is not True:
+                continue
+            quote = find_exact(raw.get("quote"), reply)
+            if not quote:  # no real evidence in the reply -> stays open
+                continue
+            from_label = item["label"]
+            item["label"] = "confirmed"
+            item["point"] = _clean_str(raw.get("point")) or item["point"]
+            item["quote"] = quote
+            item["note"] = ""
+            item["source"] = "reply"
+            item["round"] = round_no
+            resolved_ids.add(idx)
+            changes.append({"kind": "resolved", "point": item["point"], "quote": quote, "from_label": from_label})
+
+    for idx, item in enumerate(items):
+        if item["label"] in ("unclear", "missing") and idx not in resolved_ids:
+            changes.append({"kind": "still_open", "point": item["point"], "quote": "", "from_label": item["label"]})
+
+    existing_points = {i["point"].lower() for i in items}
+    new_items = normalise_items(data.get("new_items"), reply)[:MAX_NEW_ITEMS]
+    for item in new_items:
+        if item["point"].lower() in existing_points:
+            continue
+        existing_points.add(item["point"].lower())
+        item["source"] = "reply"
+        item["round"] = round_no
+        items.append(item)
+        changes.append({"kind": "new", "point": item["point"], "quote": item["quote"], "from_label": item["label"]})
+
+    deliverables = merge_deliverables(
+        normalise_deliverables(deliverables_in, previous_corpus),
+        normalise_deliverables(data.get("deliverables"), corpus),
+    )
+
+    open_items = [i for i in items if i["label"] != "confirmed"]
+    questions = normalise_questions(data.get("questions")) if open_items else []
+
+    all_replies = replies + [reply]
+    return {
+        "original_request": request,
+        "summary": _clean_str(summary, 800),
+        "items": items,
+        "vague_terms": normalise_vague_terms(vague_terms_in, previous_corpus),
+        "deliverables": deliverables,
+        "questions": questions,
+        "brief_text": build_brief_text(items, request, all_replies),
+        "counts": {label: sum(1 for i in items if i["label"] == label) for label in LABELS},
+        "replies": all_replies,
+        "changes": changes,
     }
